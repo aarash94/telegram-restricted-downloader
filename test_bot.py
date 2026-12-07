@@ -22,7 +22,7 @@ rich_walk(rm, out, ids)
 assert ids == [7], ids
 assert "".join(out).split() == ["cap", "a", "b", "x", "y"], out
 
-import glob, json, os
+import glob, json, os, shutil
 en = json.load(open("i18n/en.json", encoding="utf-8"))
 for f in glob.glob("i18n/*.json"):
     d = json.load(open(f, encoding="utf-8"))
@@ -60,6 +60,11 @@ album = {**media, "media_type": 8, "carousel_media": [media, reel]}
 blocked = instaloader.ConnectionException(
     'JSON Query to graphql/query: 401 Unauthorized - "fail" status, '
     'message "Please wait a few minutes before you try again."')
+# What the production loader (fatal_status_codes) raises for a real 401/403/429; this class inherits
+# straight from Exception, so a fallback that catches only InstaloaderException misses it.
+abort = instaloader.AbortDownloadException(
+    'Query to https://i.instagram.com/api/v1/media/4009085925228593700/info/ '
+    'responded with "401 Unauthorized"')
 
 def ig_response(url):
     assert url in ("https://cdn.example/photo.jpg", "https://cdn.example/video.mp4"), url
@@ -67,6 +72,10 @@ def ig_response(url):
     response.status_code = 200
     response.raw = BytesIO(b"downloaded media")
     return response
+
+def anonymous_page(data):
+    # Instaloader 4.16.1 reads an anonymous post from this structure on its public page.
+    return [{"xig_polaris_media": {"if_not_gated_logged_out": copy.deepcopy(data)}}]
 
 old_cwd = os.getcwd()
 with TemporaryDirectory() as tmp:
@@ -99,9 +108,112 @@ with TemporaryDirectory() as tmp:
                 files = sorted(os.listdir(folder))
                 assert sorted(os.path.splitext(f)[1] for f in files) == extensions, files
                 assert all(open(os.path.join(folder, f), "rb").read() == b"downloaded media" for f in files)
-                import shutil
                 shutil.rmtree(folder)
             loader.close()
+
+        # A refused saved session retries the public page for a public post. Only the metadata
+        # fetch falls back; the download still runs and reports success.
+        loader = instaloader.Instaloader(dirname_pattern="dl/{target}", save_metadata=False,
+                                        download_video_thumbnails=False, post_metadata_txt_pattern="", quiet=True,
+                                        fatal_status_codes=[401, 403, 429])  # matches bot.IG_LOADER
+        with patch.object(bot, "IG_LOADER", loader), patch.object(bot, "HERE", tmp), \
+                patch.dict(os.environ, IG_USERNAME="example", IG_SESSIONFILE="instagram.session"), \
+                patch.object(loader.context, "get_iphone_json", side_effect=blocked) as iphone, \
+                patch.object(loader.context, "get_page_data", return_value=anonymous_page(album)), \
+                patch.object(loader.context, "doc_id_graphql_query",
+                             side_effect=AssertionError("the fallback must use the public page, not GraphQL")), \
+                patch.object(loader.context, "get_raw", side_effect=ig_response):
+            folder, caption = bot.ig_download("DejImhvRMIk")
+            assert iphone.call_count == 1, iphone.call_count
+            assert caption == "A caption #with_tags", caption
+            files = sorted(os.listdir(folder))
+            assert sorted(os.path.splitext(f)[1] for f in files) == [".jpg", ".mp4"], files
+            assert all(open(os.path.join(folder, f), "rb").read() == b"downloaded media" for f in files)
+            shutil.rmtree(folder)
+            assert loader.context.is_logged_in, "anonymous fallback must restore the saved session"
+
+        # The production loader's fatal_status_codes turn a real 401 into AbortDownloadException,
+        # which is not an InstaloaderException; the same anonymous fallback must handle it.
+        with patch.object(bot, "IG_LOADER", loader), patch.object(bot, "HERE", tmp), \
+                patch.dict(os.environ, IG_USERNAME="example", IG_SESSIONFILE="instagram.session"), \
+                patch.object(loader.context, "get_iphone_json", side_effect=abort) as iphone, \
+                patch.object(loader.context, "get_page_data", return_value=anonymous_page(album)), \
+                patch.object(loader.context, "doc_id_graphql_query",
+                             side_effect=AssertionError("the fallback must use the public page, not GraphQL")) as graphql, \
+                patch.object(loader.context, "get_raw", side_effect=ig_response):
+            folder, caption = bot.ig_download("DejImhvRMIk")
+            assert iphone.call_count == 1, iphone.call_count
+            assert graphql.call_count == 0, graphql.call_count
+            assert caption == "A caption #with_tags", caption
+            files = sorted(os.listdir(folder))
+            assert sorted(os.path.splitext(f)[1] for f in files) == [".jpg", ".mp4"], files
+            assert all(open(os.path.join(folder, f), "rb").read() == b"downloaded media" for f in files)
+            shutil.rmtree(folder)
+            assert loader.context.is_logged_in, "anonymous fallback must restore the saved session"
+
+        # A gated page still needs the session, so the original refusal is reported.
+        with patch.object(bot, "IG_LOADER", loader), patch.object(bot, "HERE", tmp), \
+                patch.dict(os.environ, IG_USERNAME="example", IG_SESSIONFILE="instagram.session"), \
+                patch.object(loader.context, "get_iphone_json", side_effect=blocked), \
+                patch.object(loader.context, "get_page_data",
+                             return_value=[{"xig_polaris_media": {"code": "DejImhvRMIk"}}]), \
+                patch.object(loader.context, "doc_id_graphql_query",
+                             side_effect=AssertionError("the fallback must use the public page, not GraphQL")), \
+                patch.object(loader.context, "get_raw", side_effect=ig_response):
+            try:
+                bot.ig_download("DejImhvRMIk")
+                raise AssertionError("a gated post must still raise the saved-session refusal")
+            except instaloader.ConnectionException as e:
+                assert e is blocked and str(e) == str(blocked), e
+            assert loader.context.is_logged_in, "anonymous fallback must restore the saved session"
+
+        # The same gated page with the production refusal type: identity and message are preserved.
+        with patch.object(bot, "IG_LOADER", loader), patch.object(bot, "HERE", tmp), \
+                patch.dict(os.environ, IG_USERNAME="example", IG_SESSIONFILE="instagram.session"), \
+                patch.object(loader.context, "get_iphone_json", side_effect=abort), \
+                patch.object(loader.context, "get_page_data",
+                             return_value=[{"xig_polaris_media": {"code": "DejImhvRMIk"}}]), \
+                patch.object(loader.context, "doc_id_graphql_query",
+                             side_effect=AssertionError("the fallback must use the public page, not GraphQL")), \
+                patch.object(loader.context, "get_raw", side_effect=ig_response):
+            try:
+                bot.ig_download("DejImhvRMIk")
+                raise AssertionError("a gated post must still raise the saved-session refusal")
+            except instaloader.AbortDownloadException as e:
+                assert e is abort and str(e) == str(abort), e
+            assert not os.path.exists(os.path.join("dl", "DejImhvRMIk"))
+            assert loader.context.is_logged_in, "anonymous fallback must restore the saved session"
+
+        # HTTP 200 with no items is our own synthetic BadResponseException, not a refusal. If the
+        # page then refuses, report that accurate page refusal so the owner sees the refused message.
+        with patch.object(bot, "IG_LOADER", loader), patch.object(bot, "HERE", tmp), \
+                patch.dict(os.environ, IG_USERNAME="example", IG_SESSIONFILE="instagram.session"), \
+                patch.object(loader.context, "get_iphone_json", return_value={"items": []}), \
+                patch.object(loader.context, "get_page_data",
+                             return_value=[{"xig_polaris_media": {"code": "DejImhvRMIk"}}]), \
+                patch.object(loader.context, "doc_id_graphql_query",
+                             side_effect=AssertionError("the fallback must use the public page, not GraphQL")), \
+                patch.object(loader.context, "get_raw", side_effect=ig_response):
+            try:
+                bot.ig_download("DejImhvRMIk")
+                raise AssertionError("a gated post with no authenticated media must raise")
+            except instaloader.LoginRequiredException as e:
+                assert bot.ig_error(e) == bot.T['ig_blocked'], bot.ig_error(e)
+            assert loader.context.is_logged_in, "anonymous fallback must restore the saved session"
+
+        # A download failure inside the anonymous retry must propagate, not be masked as a refusal.
+        with patch.object(bot, "IG_LOADER", loader), patch.object(bot, "HERE", tmp), \
+                patch.dict(os.environ, IG_USERNAME="example", IG_SESSIONFILE="instagram.session"), \
+                patch.object(loader.context, "get_iphone_json", side_effect=blocked), \
+                patch.object(loader.context, "get_page_data", return_value=anonymous_page(album)), \
+                patch.object(loader, "download_post", side_effect=RuntimeError("disk full")):
+            try:
+                bot.ig_download("DejImhvRMIk")
+                raise AssertionError("a download failure must propagate")
+            except RuntimeError as e:
+                assert str(e) == "disk full", e
+        assert loader.context.is_logged_in, "anonymous fallback must restore the saved session"
+        loader.close()
     finally:
         os.chdir(old_cwd)
 
@@ -113,15 +225,83 @@ with patch.dict(os.environ, IG_USERNAME="example", IG_SESSIONFILE="/missing/inst
     except RuntimeError as e:
         assert "instaloader --login" in str(e) and "IG_SESSIONFILE" in str(e), e
 
-# Without a configured session, public posts still use the anonymous path.
-with patch.dict(os.environ, IG_USERNAME="", IG_SESSIONFILE=""), \
-        patch.object(bot.IG_LOADER.context, "doc_id_graphql_query", side_effect=blocked):
+# Without a configured session, public images, reels and carousels come from the public
+# post page that Instaloader 4.16.1 embeds in its HTML; the GraphQL query is never used.
+with TemporaryDirectory() as tmp:
+    old_cwd = os.getcwd()
     try:
-        bot.ig_download("DejImhvRMIk")
-        raise AssertionError("The rejected anonymous query must fail")
-    except instaloader.ConnectionException as e:
-        message = bot.ig_error(e)
-        assert "IG_USERNAME" in message and "graphql/query" not in message, message
+        os.chdir(tmp)
+        for data, extensions in ((media, [".jpg"]), (reel, [".mp4"]), (album, [".jpg", ".mp4"])):
+            loader = instaloader.Instaloader(dirname_pattern="dl/{target}", save_metadata=False,
+                                            download_video_thumbnails=False, post_metadata_txt_pattern="", quiet=True)
+            with patch.object(bot, "IG_LOADER", loader), \
+                    patch.dict(os.environ, IG_USERNAME="", IG_SESSIONFILE=""), \
+                    patch.object(loader.context, "get_page_data", return_value=anonymous_page(data)), \
+                    patch.object(loader.context, "doc_id_graphql_query",
+                                 side_effect=AssertionError("anonymous posts must use the public page, not GraphQL")), \
+                    patch.object(loader.context, "get_raw", side_effect=ig_response):
+                folder, caption = bot.ig_download("DejImhvRMIk")
+                assert folder == os.path.join("dl", "DejImhvRMIk"), folder
+                assert caption == "A caption #with_tags", caption
+                files = sorted(os.listdir(folder))
+                assert sorted(os.path.splitext(f)[1] for f in files) == extensions, files
+                assert all(open(os.path.join(folder, f), "rb").read() == b"downloaded media" for f in files)
+                shutil.rmtree(folder)
+            loader.close()
+    finally:
+        os.chdir(old_cwd)
+
+# A gated page has xig_polaris_media but no if_not_gated_logged_out: a login is required.
+with TemporaryDirectory() as tmp:
+    old_cwd = os.getcwd()
+    try:
+        os.chdir(tmp)
+        loader = instaloader.Instaloader(dirname_pattern="dl/{target}", save_metadata=False,
+                                        download_video_thumbnails=False, post_metadata_txt_pattern="", quiet=True)
+        with patch.object(bot, "IG_LOADER", loader), \
+                patch.dict(os.environ, IG_USERNAME="", IG_SESSIONFILE=""), \
+                patch.object(loader.context, "get_page_data",
+                             return_value=[{"xig_polaris_media": {"code": "DejImhvRMIk"}}]), \
+                patch.object(loader.context, "doc_id_graphql_query",
+                             side_effect=AssertionError("gated posts must not query GraphQL")), \
+                patch.object(loader.context, "get_raw", side_effect=ig_response):
+            try:
+                bot.ig_download("DejImhvRMIk")
+                raise AssertionError("a gated post must raise LoginRequiredException")
+            except instaloader.LoginRequiredException as e:
+                assert bot.ig_error(e) == bot.T['ig_blocked'], bot.ig_error(e)
+        assert not os.path.exists(os.path.join("dl", "DejImhvRMIk"))
+        loader.close()
+    finally:
+        os.chdir(old_cwd)
+
+# A page without xig_polaris_media means the metadata request was refused.
+with TemporaryDirectory() as tmp:
+    old_cwd = os.getcwd()
+    try:
+        os.chdir(tmp)
+        loader = instaloader.Instaloader(dirname_pattern="dl/{target}", save_metadata=False,
+                                        download_video_thumbnails=False, post_metadata_txt_pattern="", quiet=True)
+        with patch.object(bot, "IG_LOADER", loader), \
+                patch.dict(os.environ, IG_USERNAME="", IG_SESSIONFILE=""), \
+                patch.object(loader.context, "get_page_data", return_value=[]), \
+                patch.object(loader.context, "doc_id_graphql_query",
+                             side_effect=AssertionError("a refused page must not query GraphQL")), \
+                patch.object(loader.context, "get_raw", side_effect=ig_response):
+            try:
+                bot.ig_download("DejImhvRMIk")
+                raise AssertionError("missing page data must raise BadResponseException")
+            except instaloader.BadResponseException as e:
+                assert bot.ig_error(e) == bot.T['ig_blocked'], bot.ig_error(e)
+        assert not os.path.exists(os.path.join("dl", "DejImhvRMIk"))
+        loader.close()
+    finally:
+        os.chdir(old_cwd)
+
+# Only the metadata refusal is blocked; an unparseable media type stays a raw error.
+assert bot.ig_error(instaloader.BadResponseException("Fetching Post metadata failed.")) == bot.T['ig_blocked']
+assert bot.ig_error(instaloader.BadResponseException("Unknown media_type in metadata")) == \
+    "BadResponseException: Unknown media_type in metadata"
 assert bot.ig_error(ValueError("unrelated failure")) == "ValueError: unrelated failure"
 assert "IG_USERNAME" in bot.ig_error(instaloader.QueryReturnedForbiddenException("403 Forbidden"))
 assert "IG_USERNAME" in bot.ig_error(instaloader.AbortDownloadException("feedback_required"))

@@ -1,6 +1,7 @@
 telethon>=1.45
 cryptg             # faster MTProto crypto
-instaloader>=4.15  # Instagram posts and reels
+instaloader>=4.16.1  # Instagram posts and reels; 4.16.1 reads media from the public post page when
+                     # anonymous API/GraphQL queries are refused
 pillow             # converts Instagram's webp pictures to jpg so Telegram shows them as photos
 hachoir            # lets Telethon read video dimensions/duration so reels arrive as streamable videos
 yt-dlp[default]>=2025.10.22  # YouTube formats; this floor requires Python 3.10+ on purpose. [default] is not

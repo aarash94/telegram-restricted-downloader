@@ -9,7 +9,7 @@ One Python file, no database, no web server.
 ## What it does
 
 - 🧱 **Reads Telegram's new rich posts.** Since 2026 some channels publish block-based posts (the Instant View format). Their classic text and media fields are empty, so every other bot of this kind returns nothing. This one flattens the blocks and sends the text plus every photo and video in them.
-- 📸 **Instagram posts and reels.** Every photo and video arrives as one album, caption included. Public posts work anonymously when Instagram permits it; a saved login can be used when it refuses anonymous requests.
+- 📸 **Instagram posts and reels.** Every photo and video arrives as one album, caption included. Public posts are read from the media embedded in the public post page (Instaloader 4.16.1+), so they usually work anonymously; a saved login is still needed for private or gated posts, or when Instagram refuses the page request.
 - ▶️ **YouTube, with a menu.** Paste a link and the bot replies with one button per option, each labelled with quality, extension and size. Tap one and the file arrives, named after the video, as a playable video with a preview.
 - 🎵 **Spotify tracks.** Paste a track link and get matching YouTube audio as M4A, with Spotify title, artist, album and cover art. AAC sources are kept without re-encoding; this does not download Spotify's own audio.
 - ✖️ **X/Twitter posts.** Photos, videos and GIFs arrive together with the post text. Text-only posts arrive as ordinary messages. No extra downloader dependency is needed.
@@ -50,7 +50,7 @@ https://x.com/username/status/123         X post, photos, videos/GIFs and text
 https://twitter.com/username/status/123   same, legacy Twitter link
 ```
 
-Instagram stories and highlights are not supported. Instagram may limit downloads even for public posts. See [Instagram login](#instagram-login) if it returns `401 Unauthorized` or *"Please wait a few minutes before you try again."*
+Instagram stories and highlights are not supported. Public posts are read from the post page, which works when Instagram refuses anonymous API queries, but Instagram can still refuse that page or limit downloads. See [Instagram login](#instagram-login) if it returns `401 Unauthorized` or *"Please wait a few minutes before you try again."*; when Instagram refuses the post page itself, the bot reports its Instagram-refused message rather than the raw error.
 
 Playlists are not supported on YouTube: only the single video in the link is offered.
 
@@ -79,7 +79,7 @@ X and YouTube cookies are configured separately. The signed-in account must have
 
 ## Instagram login
 
-The bot uses anonymous requests by default. If Instagram refuses them, create a saved session on the machine running the bot, using the same Python environment as the bot:
+Public posts are read from the media embedded in Instagram's public post page, so the bot does not need an account for them. A signed-in session is still needed for private or gated posts, and for when Instagram refuses the page request itself. To create one on the machine running the bot, using the same Python environment as the bot:
 
 ```sh
 python -m instaloader --login YOUR_USERNAME
@@ -91,7 +91,7 @@ Replace `YOUR_USERNAME` with your Instagram username. Follow the password and tw
 IG_USERNAME=YOUR_USERNAME
 ```
 
-The bot reads Instaloader's saved session and uses its authenticated media endpoint instead of the GraphQL query that returned the error. It does not ask for your Instagram password in Telegram or store it in `.env`. Private posts require the signed-in account to have access.
+The bot reads Instaloader's saved session and uses its authenticated media endpoint. If that request is refused, it retries public posts anonymously through the public post page; private or gated posts still fail and need the session to have access. It does not ask for your Instagram password in Telegram or store it in `.env`.
 
 Leave `IG_SESSIONFILE` empty to use Instaloader's default session location. For a bot running under a different OS account, copy your own session file to the bot's machine and set `IG_SESSIONFILE` to its path. Relative paths are resolved beside `bot.py`. Session files grant account access; keep them private and out of version control (names ending in `.session` are already ignored).
 
@@ -179,7 +179,7 @@ The bot turns the failures it knows about into plain sentences rather than passi
 | What you see | What is actually wrong |
 | --- | --- |
 | *"Sign in to confirm you're not a bot"* | YouTube is challenging the address. Set `YT_COOKIES`. |
-| Instagram `401 Unauthorized` / *"Please wait a few minutes"* | Instagram refused the request. Pause downloads and configure a saved session via `IG_USERNAME`; see [Instagram login](#instagram-login). If already configured, check the account in a browser and renew its session. |
+| Instagram `401 Unauthorized` / *"Please wait a few minutes"* / Instagram refuses the public post page | Instagram refused the request or the public post page; the bot reports it as its Instagram-refused message. Pause downloads and configure a saved session via `IG_USERNAME`; see [Instagram login](#instagram-login). Public posts are retried anonymously through the page, but private/gated posts always need the session. If already configured, check the account in a browser and renew its session. |
 | *"Failed to decrypt with DPAPI"* | A Chromium browser was named on Windows. Export a `cookies.txt`, or use Firefox. |
 | *"The page needs to be reloaded"* | With cookies set, yt-dlp asks for a player YouTube is refusing ([yt-dlp#16212](https://github.com/yt-dlp/yt-dlp/issues/16212), [#17389](https://github.com/yt-dlp/yt-dlp/issues/17389)). Adjust `YT_CLIENTS`. |
 | *"Requested format is not available"* | The challenge solver is missing, or there is no JS runtime. Run `pip install -U "yt-dlp[default]"` and check `YT_JS_RUNTIME`. |
@@ -196,7 +196,7 @@ Everything lives in `.env` next to `bot.py`. See `.env.example` for the full lis
 | `BOT_TOKEN` | — | From @BotFather. Required. |
 | `OWNER` | *(empty)* | Comma-separated Telegram ids allowed to use the bot. Empty means only the account you logged in with. Anyone not on the list who messages the bot is shown their own id, which is the easy way to collect ids from people you want to add. |
 | `BOT_LANG` | `en` | Reply language, a file name in `i18n/`. |
-| `IG_USERNAME` | *(empty)* | Instagram username for a session created with `python -m instaloader --login USERNAME`. Empty means anonymous requests. |
+| `IG_USERNAME` | *(empty)* | Instagram username for a session created with `python -m instaloader --login USERNAME`. Optional for public posts, which are read from the public post page; required for private/gated posts and when the page is refused. |
 | `IG_SESSIONFILE` | *(empty)* | Saved Instagram session file. Empty uses Instaloader's default location; relative paths start beside `bot.py`. |
 | `X_COOKIES` | *(empty)* | X/Twitter cookies: browser name or exported cookies file. Separate from `YT_COOKIES`. |
 
@@ -238,7 +238,7 @@ python test_bot.py
 python test_downloaders.py
 ```
 
-Plain asserts, no test framework, and it needs nothing from the network. Instagram photos, reels and mixed albums are checked with a saved test session and simulated network responses, including refused requests. The YouTube format menu is built from a captured format list so the size labels, codec preference and height cap can all be checked offline.
+Plain asserts, no test framework, and it needs nothing from the network. Instagram public photos, reels and mixed albums are checked anonymously against the public post page structure used by Instaloader 4.16.1, alongside gated/missing-page refusals and a saved-session refusal that falls back to the page. A separate saved-session success test covers the authenticated endpoint. The YouTube format menu is built from a captured format list so the size labels, codec preference and height cap can all be checked offline.
 
 Spotify/X checks cover link validation, client reuse, photo/text/long-note posts, multi-video posts and upload-failure cleanup. A short generated AAC fixture exercises the real yt-dlp download/postprocessing and spotDL metadata pipeline across separate worker threads, verifies its tags and confirms AAC is not re-encoded. Only network operations are replaced.
 
@@ -250,7 +250,7 @@ Spotify/X checks cover link validation, client reuse, photo/text/long-note posts
 
 Two Telethon clients run in one process. Your own account (a user session) fetches the Telegram message and, if needed, downloads the media. The bot re-sends it to you. Bots cannot read arbitrary chats or copy out of protected ones, which is why the user session is required. For private chats the fetching account must already be a member.
 
-Instagram posts are fetched with instaloader: anonymously by default, or through its authenticated media endpoint when `IG_USERNAME` names a saved session. YouTube links are read with yt-dlp, which needs no login unless YouTube's challenge forces the question.
+Instagram posts are fetched with instaloader. Without a session, public posts are read from the media embedded in Instagram's public post page (Instaloader 4.16.1+), which keeps working when anonymous API/GraphQL queries are refused. When `IG_USERNAME` names a saved session, its authenticated media endpoint is preferred; if that is refused, public posts fall back to the page, while private/gated posts still require the session. YouTube links are read with yt-dlp, which needs no login unless YouTube's challenge forces the question.
 
 Spotify matching and tagging use spotDL; X uses the existing yt-dlp library. Blocking downloads run off the bot's event loop. A shared lock permits one active job, and unique Spotify/X request directories are removed after delivery or upload failure.
 

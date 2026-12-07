@@ -87,6 +87,16 @@ def ig_parse(text):
     return m and m.group(1)
 
 
+def ig_finished(post, code):
+    """Convert Instagram's webp pictures and report the folder and caption of a finished download."""
+    folder = os.path.join("dl", code)
+    for f in os.listdir(folder):  # Instagram serves newer pictures as webp, which Telegram shows as a sticker/file
+        if f.endswith(".webp"):
+            Image.open(os.path.join(folder, f)).convert("RGB").save(os.path.join(folder, f[:-5] + ".jpg"), quality=95)
+            os.remove(os.path.join(folder, f))
+    return folder, post.caption or ""
+
+
 def ig_download(code):
     """Blocking: download every photo/video of an Instagram post into dl/<code>/; return (folder, caption)."""
     username = os.environ.get("IG_USERNAME", "").strip()
@@ -101,29 +111,49 @@ def ig_download(code):
         # Use the authenticated media endpoint, avoiding the GraphQL query that
         # Instagram refuses with 401 even for some signed-in sessions.
         mediaid = instaloader.Post.shortcode_to_mediaid(code)
-        data = IG_LOADER.context.get_iphone_json(f"api/v1/media/{mediaid}/info/", {})
-        items = data.get("items") or []
-        if not items:
-            raise instaloader.BadResponseException("Instagram returned no media for this post.")
-        post = instaloader.Post.from_iphone_struct(IG_LOADER.context, items[0])
+        try:
+            data = IG_LOADER.context.get_iphone_json(f"api/v1/media/{mediaid}/info/", {})
+            items = data.get("items") or []
+            if not items:
+                raise instaloader.BadResponseException("Instagram returned no media for this post.")
+            post = instaloader.Post.from_iphone_struct(IG_LOADER.context, items[0])
+        except (instaloader.InstaloaderException, instaloader.AbortDownloadException) as original:
+            # A saved session can be refused despite having access. The public page embeds a public
+            # post's media, so retry there anonymously. Only the metadata fetch falls back this way;
+            # a failure while downloading must surface as it is.
+            with IG_LOADER.context.anonymous_copy():
+                try:
+                    post = instaloader.Post.from_shortcode(IG_LOADER.context, code)
+                except (instaloader.InstaloaderException, instaloader.AbortDownloadException) as anonymous:
+                    # Gated or private: the saved session is still required, so keep the original error.
+                    # But an authenticated "no media" is our own synthetic error, not a refusal; when the
+                    # page itself refuses, report that accurate refusal instead of the synthetic one.
+                    if ig_refused(anonymous) and not ig_refused(original):
+                        raise anonymous
+                    raise original
+                IG_LOADER.download_post(post, target=code)
+            return ig_finished(post, code)
     else:
         post = instaloader.Post.from_shortcode(IG_LOADER.context, code)
     IG_LOADER.download_post(post, target=code)
-    folder = os.path.join("dl", code)
-    for f in os.listdir(folder):  # Instagram serves newer pictures as webp, which Telegram shows as a sticker/file
-        if f.endswith(".webp"):
-            Image.open(os.path.join(folder, f)).convert("RGB").save(os.path.join(folder, f[:-5] + ".jpg"), quality=95)
-            os.remove(os.path.join(folder, f))
-    return folder, post.caption or ""
+    return ig_finished(post, code)
+
+
+def ig_refused(e):
+    """True when Instagram refused the request, as opposed to returning something we cannot parse."""
+    msg = str(e).lower()
+    if isinstance(e, instaloader.BadResponseException):
+        # 4.16.1 raises this when the public page carries no embedded post data at all.
+        return "fetching post metadata failed" in msg
+    return isinstance(e, (instaloader.ConnectionException, instaloader.LoginRequiredException,
+                          instaloader.AbortDownloadException, instaloader.QueryReturnedForbiddenException)) and any(
+            s in msg for s in ("401", "403", "429", "please wait", "login", "checkpoint", "challenge", "feedback_required"))
 
 
 def ig_error(e):
-    msg = str(e)
-    if isinstance(e, (instaloader.ConnectionException, instaloader.LoginRequiredException,
-                      instaloader.AbortDownloadException, instaloader.QueryReturnedForbiddenException)) and any(
-            s in msg.lower() for s in ("401", "403", "429", "please wait", "login", "checkpoint", "challenge", "feedback_required")):
+    if ig_refused(e):
         return T['ig_blocked']
-    return f"{type(e).__name__}: {msg[:3000]}"
+    return f"{type(e).__name__}: {str(e)[:3000]}"
 
 
 def yt_parse(text):
