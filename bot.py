@@ -6,7 +6,7 @@ Spotify track links return matching YouTube audio; X links return photos, videos
 Your own account (user session) fetches + downloads; the bot re-sends to you.
 First run asks for your phone + login code once, then sessions are saved to *.session files.
 """
-import asyncio, json, os, re, shutil
+import asyncio, importlib.util, json, os, re, shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from html import unescape
@@ -53,6 +53,9 @@ YT_AUDIO_KBPS = [int(x) for x in os.environ.get("YT_AUDIO_KBPS", "128,192,320").
 # yt-dlp picks tv_downgraded whenever cookies are present, and YouTube currently rejects that client with
 # "The page needs to be reloaded" (yt-dlp#16212, #17389). Naming the working clients sidesteps it.
 YT_CLIENTS = [c.strip() for c in os.environ.get("YT_CLIENTS", "default,-tv_downgraded,web_embedded").split(",") if c.strip()]
+# yt-dlp 2026.12 enables deno only by default, so a machine with just node on PATH would fail to solve
+# YouTube's signature challenge. These are the runtimes the bot enables when it finds them on PATH.
+YT_JS_RUNTIMES = {"deno": "deno", "node": "node"}
 YT_PENDING = {}  # callback token -> (chat_id, video_id, title, choices); one entry per open choice keyboard
 SPOTIFY_CLIENT = None  # initialized only on the first track; reused under main's download lock
 
@@ -222,12 +225,6 @@ def yt_choices(info):
     return out
 
 
-def yt_info(vid):
-    """Blocking: probe a video's formats without downloading; yt-dlp picks the player client for us."""
-    with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "noplaylist": True}) as y:
-        return y.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False)
-
-
 YT_BROWSERS = ("brave", "chrome", "chromium", "edge", "firefox", "opera", "safari", "vivaldi", "whale")
 
 
@@ -252,20 +249,47 @@ def yt_cookies(setting="YT_COOKIES"):
 
 
 def yt_has_runtime():
-    return bool(os.environ.get("YT_JS_RUNTIME", "").strip()) or shutil.which("deno") or shutil.which("node")
+    """True only when yt-dlp's effective runtime list holds a runtime and version it can use.
+
+    Finding an executable is not enough: yt-dlp supports deno 2.3+ and node 22+, and older versions
+    are reported through JsRuntimeInfo.supported. A bad YT_JS_RUNTIME must not raise from an error
+    formatter, so it counts as absent here.
+    """
+    try:
+        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, **yt_js_runtime()}) as y:
+            return any(runtime and runtime.info and runtime.info.supported
+                       for runtime in y._js_runtimes.values())
+    except Exception:
+        return False
+
+
+def yt_has_ejs():
+    """True when yt-dlp's challenge-solver scripts are installed (they come with yt-dlp[default])."""
+    try:
+        return importlib.util.find_spec("yt_dlp_ejs") is not None
+    except (ImportError, ValueError):
+        return False
 
 
 def yt_js_runtime():
     """YouTube only serves playable streams when a JavaScript runtime can solve its signature cipher, and
-    yt-dlp needs deno or node for that. PATH is the usual source; YT_JS_RUNTIME names the executable
-    directly, which spares anyone the business of editing PATH.
+    yt-dlp needs deno or node for that. PATH is the usual source, but yt-dlp 2026.12 defaults to deno
+    alone; enabling every supported runtime found there keeps a node-only machine working. YT_JS_RUNTIME
+    names the executable directly and wins over detection, which spares anyone the business of editing PATH.
     """
     p = os.environ.get("YT_JS_RUNTIME", "").strip().strip('"')
-    if not p:
-        return {}
-    if not os.path.isfile(p):
-        raise RuntimeError(f"YT_JS_RUNTIME: {p!r} is not a file. Point it at deno.exe or node.exe.")
-    return {"js_runtimes": {"deno" if "deno" in os.path.basename(p).lower() else "node": {"path": p}}}
+    if p:
+        if not os.path.isfile(p):
+            raise RuntimeError(f"YT_JS_RUNTIME: {p!r} is not a file. Point it at deno.exe or node.exe.")
+        return {"js_runtimes": {runtime_name(p): {"path": p}}}
+    found = {name: {} for name, exe in YT_JS_RUNTIMES.items() if shutil.which(exe)}
+    return {"js_runtimes": found} if found else {}
+
+
+def runtime_name(path):
+    """yt-dlp keys js_runtimes by runtime name; derive it from the executable's basename."""
+    base = os.path.basename(path).lower()
+    return "deno" if "deno" in base else "node"
 
 
 def yt_opts():
@@ -284,15 +308,22 @@ def yt_error(e):
         return T['yt_botcheck']
     if "DPAPI" in msg:  # Windows sealed the browser's cookies for a different account than this one runs as
         return T['yt_dpapi']
-    if not yt_has_runtime() and (
-            "needs to be reloaded" in msg or "Requested format is not available" in msg):
-        # YouTube's clients only sign their streams when a JS runtime can solve the cipher, and yt-dlp
-        # reports the missing runtime as an unplayable page or an empty format list
-        return T['yt_noruntime']
-    if "needs to be reloaded" in msg:  # yt-dlp's cookie path lands on a player YouTube is refusing
-        return T['yt_stale']
+    if "needs to be reloaded" in msg:
+        if not yt_has_runtime():
+            # YouTube's clients only sign their streams when a JS runtime can solve the cipher, and yt-dlp
+            # reports the missing runtime as an unplayable page
+            return T['yt_noruntime']
+        return T['yt_stale']  # yt-dlp's cookie path lands on a player YouTube is refusing
     if "challenge solving failed" in msg:
         return T['yt_noejs']
+    if "Requested format is not available" in msg:
+        # The runtime may be absent or too old, the solver scripts may be missing, or yt-dlp itself may
+        # be too old. Never hand the raw DownloadError to the user.
+        if not yt_has_runtime():
+            return T['yt_noruntime']
+        if not yt_has_ejs():
+            return T['yt_noejs']
+        return T['yt_noformats']
     return f"{type(e).__name__}: {msg[:400]}"
 
 

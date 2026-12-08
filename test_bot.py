@@ -387,6 +387,177 @@ assert yt_error(Exception("ERROR: \x1b[0;31m[x] \x1b[0m [youtube] abc: Sign in t
 assert yt_error(ValueError("no such format")) == "ValueError: no such format"
 assert yt_error(Exception("ERROR: Failed to decrypt with DPAPI. See ... for more info")) == T['yt_dpapi']
 
+# yt-dlp 2026.12 enables deno only by default, so a node-only host must be enabled explicitly.
+# PATH detection is offline: shutil.which is replaced, nothing is executed.
+from bot import yt_js_runtime, yt_opts, yt_has_runtime, yt_info, yt_download
+
+_saved_runtime = os.environ.pop("YT_JS_RUNTIME", None)
+
+
+def _which_only(*names):
+    return lambda exe: f"/usr/bin/{exe}" if exe in names else None
+
+
+try:
+    with patch.object(bot.shutil, "which", side_effect=_which_only("node")):
+        assert yt_js_runtime() == {"js_runtimes": {"node": {}}}, yt_js_runtime()
+    with patch.object(bot.shutil, "which", side_effect=_which_only("deno")):
+        assert yt_js_runtime() == {"js_runtimes": {"deno": {}}}, yt_js_runtime()
+    with patch.object(bot.shutil, "which", side_effect=_which_only("deno", "node")):
+        assert yt_js_runtime() == {"js_runtimes": {"deno": {}, "node": {}}}, yt_js_runtime()
+    with patch.object(bot.shutil, "which", return_value=None):
+        assert yt_js_runtime() == {}, yt_js_runtime()
+        assert "js_runtimes" not in yt_opts()  # nothing found: let yt-dlp's own default stand
+    with patch.object(bot.shutil, "which", side_effect=_which_only("node")):
+        # yt_info and yt_download both build their options through yt_opts
+        assert yt_opts()["js_runtimes"] == {"node": {}}, yt_opts()["js_runtimes"]
+
+    # ...and both must forward that mapping, not merely leave it in yt_opts. Capture the options they
+    # actually hand to YoutubeDL, with the network calls replaced.
+    captured = []
+
+    class RecordingYDL:
+        def __init__(self, opts):
+            captured.append(opts)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def extract_info(self, url, download=False):
+            assert (url, download) == ("https://www.youtube.com/watch?v=abc", False)
+            return {"title": "Title"}
+
+        def download(self, urls):
+            assert urls == ["https://www.youtube.com/watch?v=abc"]
+            open(os.path.join(os.path.dirname(captured[-1]["outtmpl"]), "Title.mp4"), "w").close()
+
+    with TemporaryDirectory() as d, patch.object(bot.shutil, "which", side_effect=_which_only("node")), \
+            patch.object(bot.yt_dlp, "YoutubeDL", RecordingYDL), patch.object(bot, "yt_ffmpeg", return_value={}):
+        assert yt_info("abc") == {"title": "Title"}
+        assert yt_download("abc", ("", "bv*+ba", None, 0), d, "Title") == os.path.join(d, "Title.mp4")
+    assert len(captured) == 2, captured
+    assert captured[0]["js_runtimes"] == {"node": {}}, captured[0].get("js_runtimes")
+    assert captured[1]["js_runtimes"] == {"node": {}}, captured[1].get("js_runtimes")
+
+    # YT_JS_RUNTIME still wins and names the runtime from the executable's basename
+    with TemporaryDirectory() as d:
+        deno = os.path.join(d, "deno.exe")
+        node = os.path.join(d, "node.exe")
+        open(deno, "w").close()
+        open(node, "w").close()
+        os.environ["YT_JS_RUNTIME"] = deno
+        assert yt_js_runtime() == {"js_runtimes": {"deno": {"path": deno}}}, yt_js_runtime()
+        # an explicit YT_JS_RUNTIME wins even when PATH also finds another runtime
+        with patch.object(bot.shutil, "which", side_effect=_which_only("node")):
+            assert yt_js_runtime() == {"js_runtimes": {"deno": {"path": deno}}}, yt_js_runtime()
+        os.environ["YT_JS_RUNTIME"] = node
+        assert yt_js_runtime() == {"js_runtimes": {"node": {"path": node}}}, yt_js_runtime()
+        os.environ["YT_JS_RUNTIME"] = os.path.join(d, "missing-node.exe")
+        try:
+            yt_js_runtime()
+            raise AssertionError("a missing YT_JS_RUNTIME should raise")
+        except RuntimeError as e:
+            assert "not a file" in str(e), e
+        assert yt_has_runtime() is False  # error formatting must not raise on a bad path
+    os.environ.pop("YT_JS_RUNTIME", None)
+
+    # yt_has_runtime follows yt-dlp's version support check, not merely executable presence
+    class _Info:
+        def __init__(self, supported):
+            self.supported = supported
+
+    class _Runtime:
+        def __init__(self, info):
+            self.info = info
+
+    def _fake_ydl(*runtimes):
+        class FakeYDL:
+            def __init__(self, opts):
+                self._js_runtimes = dict(enumerate(runtimes))
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        return FakeYDL
+
+    with patch.object(bot.yt_dlp, "YoutubeDL", _fake_ydl(_Runtime(_Info(True)))):
+        assert yt_has_runtime() is True
+    with patch.object(bot.yt_dlp, "YoutubeDL", _fake_ydl(_Runtime(_Info(False)))):
+        assert yt_has_runtime() is False  # found, but too old for yt-dlp
+    with patch.object(bot.yt_dlp, "YoutubeDL", _fake_ydl(_Runtime(None))):
+        assert yt_has_runtime() is False
+    with patch.object(bot.yt_dlp, "YoutubeDL", _fake_ydl()):
+        assert yt_has_runtime() is False
+
+    # The real yt-dlp JsRuntimeInfo version gate, not a fake: which() decides what the bot enables,
+    # and yt-dlp's own executable probe is replaced so nothing is executed. bot.shutil is the shutil
+    # module, so the same which() patch is visible to yt-dlp as well.
+    jsruntime = bot.yt_dlp.utils._jsruntime
+
+    def _version_output(versions):
+        def probe(exe, args, ignore_return_code=False):
+            name = "deno" if "deno" in exe.lower() else "node" if "node" in exe.lower() else None
+            return versions.get(name)
+        return probe
+
+    # The minimums come from the installed yt-dlp: they differ between the requirements floor
+    # (2025.11.12, node 20+) and current releases (node 22+), so derive them instead of hardcoding.
+    def _version_text(parts):
+        return ".".join(str(part) for part in parts)
+
+    node_min = jsruntime.NodeJsRuntime.MIN_SUPPORTED_VERSION
+    deno_min = jsruntime.DenoJsRuntime.MIN_SUPPORTED_VERSION
+    node_ok = "v" + _version_text(node_min)
+    node_old = "v" + _version_text((max(node_min[0] - 1, 0),) + node_min[1:])
+    deno_ok = "deno " + _version_text(deno_min)
+
+    with patch.object(bot.shutil, "which", side_effect=_which_only("node")), \
+            patch.object(jsruntime, "_get_exe_version_output", _version_output({"node": node_ok})):
+        assert yt_has_runtime() is True
+    with patch.object(bot.shutil, "which", side_effect=_which_only("node")), \
+            patch.object(jsruntime, "_get_exe_version_output", _version_output({"node": node_old})):
+        assert yt_has_runtime() is False  # node found, but below yt-dlp's minimum
+    with patch.object(bot.shutil, "which", side_effect=_which_only("deno")), \
+            patch.object(jsruntime, "_get_exe_version_output", _version_output({"deno": deno_ok})):
+        assert yt_has_runtime() is True
+    with patch.object(bot.shutil, "which", return_value=None), \
+            patch.object(jsruntime, "_get_exe_version_output", _version_output({})):
+        assert yt_has_runtime() is False
+
+    # "Requested format is not available" has three actionable causes and no raw yt-dlp error
+    FORMAT = Exception("ERROR: [youtube] abc: Requested format is not available. "
+                       "Use --list-formats for a list of available formats")
+    with patch.object(bot, "yt_has_runtime", return_value=False):
+        assert yt_error(FORMAT) == T['yt_noruntime']
+        # the bot-check and stale-page mappings must still win over the requested-format branch
+        assert yt_error(Exception("Sign in to confirm you're not a bot. Requested format is not available")) == T['yt_botcheck']
+        assert yt_error(Exception("ERROR: The page needs to be reloaded. Requested format is not available")) == T['yt_noruntime']
+        # so must DPAPI and challenge-solving failures, runtime or not
+        assert yt_error(Exception("Failed to decrypt with DPAPI. Requested format is not available")) == T['yt_dpapi']
+        assert yt_error(Exception("challenge solving failed. Requested format is not available")) == T['yt_noejs']
+    with patch.object(bot, "yt_has_runtime", return_value=True):
+        assert yt_error(Exception("ERROR: The page needs to be reloaded. Requested format is not available")) == T['yt_stale']
+        assert yt_error(Exception("Failed to decrypt with DPAPI. Requested format is not available")) == T['yt_dpapi']
+        assert yt_error(Exception("challenge solving failed. Requested format is not available")) == T['yt_noejs']
+    with patch.object(bot, "yt_has_runtime", return_value=True), patch.object(bot, "yt_has_ejs", return_value=False):
+        assert yt_error(FORMAT) == T['yt_noejs']
+    with patch.object(bot, "yt_has_runtime", return_value=True), patch.object(bot, "yt_has_ejs", return_value=True):
+        assert yt_error(FORMAT) == T['yt_noformats']
+
+    with patch.object(bot, "yt_has_runtime", return_value=True):
+        assert yt_error(Exception("ERROR: The page needs to be reloaded")) == T['yt_stale']
+    assert yt_error(Exception("ERROR: challenge solving failed")) == T['yt_noejs']
+finally:
+    os.environ.pop("YT_JS_RUNTIME", None)
+    if _saved_runtime is not None:
+        os.environ["YT_JS_RUNTIME"] = _saved_runtime
+
 # the choice keyboard has to be inline buttons with callback data: Button.text is a reply-keyboard button
 # that takes no data at all, and callback_data is capped at 64 bytes
 from telethon import Button
