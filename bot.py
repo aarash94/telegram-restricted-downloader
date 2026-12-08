@@ -194,12 +194,17 @@ def yt_choices(info):
     Each choice is (label, format selector, postprocessors, expected bytes). Video is mp4 only, so the
     menu stays small and the merged file plays everywhere; audio is the best m4a re-encoded to mp3.
 
+    Normally a video button pairs a video-only stream with a separate audio-only one. When YouTube offers
+    no such pair (some clients hand back only a ready-made merged stream), the merged mp4 is offered as-is
+    and the mp3 buttons re-extract its audio, rather than returning an empty menu.
+
     Selectors are height-bound filters rather than the format ids seen here, because the download
     re-extracts and YouTube may hand back a different list than the one this menu was built from.
     """
     fmts = [f for f in info.get("formats") or [] if f.get("ext") != "mhtml"]  # drop storyboard thumbnails
     audio = [f for f in fmts if f.get("vcodec") == "none" and f.get("acodec") not in (None, "none")]
     video = [f for f in fmts if f.get("vcodec") not in (None, "none") and f.get("acodec") == "none"]
+    combined = [f for f in fmts if f.get("vcodec") not in (None, "none") and f.get("acodec") not in (None, "none")]
     best_a = max((f for f in audio if f.get("ext") == "m4a" and f.get("protocol") == "https"),
                  key=lambda f: f.get("abr") or 0, default=None) or max(audio, key=lambda f: f.get("abr") or 0, default=None)
     out, a_size = [], (best_a.get("filesize") or best_a.get("filesize_approx")) if best_a else 0
@@ -216,11 +221,31 @@ def yt_choices(info):
                f"/bv*[height<={h}][ext=mp4]+ba[ext=m4a]/b[height<={h}][ext=mp4]")
         out.append((f"🎬 {h}p · mp4 · {human_size((v.get('filesize') or v.get('filesize_approx') or 0) + (a_size or 0))}",
                     sel, None, (v.get("filesize") or v.get("filesize_approx") or 0) + (a_size or 0)))
+    if not out:  # nothing could be paired, so offer YouTube's own merged mp4 streams instead of an empty menu
+        for h in sorted({f["height"] for f in combined
+                         if f.get("ext") == "mp4" and f.get("protocol") == "https"
+                         and f.get("height") and f["height"] <= YT_MAX_H}, reverse=True):
+            same = [f for f in combined if f.get("ext") == "mp4" and f.get("protocol") == "https"
+                    and f.get("height") == h]
+            # same preference as the adaptive path: avc1 first, then the highest bitrate
+            v = max((f for f in same if (f.get("vcodec") or "").startswith("avc1")), key=lambda f: f.get("tbr") or 0, default=None) \
+                or max(same, key=lambda f: f.get("tbr") or 0, default=None)
+            if not v:
+                continue
+            size = v.get("filesize") or v.get("filesize_approx") or 0
+            # avc1 first so the download matches the H.264 stream the label was sized from; the second
+            # alternative still prefers a merged stream over a silent video-only one, hence [acodec!=none].
+            out.append((f"🎬 {h}p · mp4 · {human_size(size)}",
+                        f"b[vcodec^=avc1][height<={h}][ext=mp4][acodec!=none]"
+                        f"/b[height<={h}][ext=mp4][acodec!=none]", None, size))
     dur = info.get("duration") or 0
-    if best_a:
+    if best_a or combined:
+        # `ba` is best audio-only and never falls back to a merged format. When there is no audio-only
+        # stream at all, the final /b[acodec!=none] alternative re-extracts audio from a merged one.
+        a_sel = "ba[ext=m4a]/ba/b" if best_a else "ba[ext=m4a]/ba/b[acodec!=none]"
         for kbps in sorted(YT_AUDIO_KBPS, reverse=True):  # every configured tier is offered, even above
             size = int(dur * kbps * 125)  # the source's own bitrate, which is what the owner asked to pick
-            out.append((f"🎵 audio · mp3 {kbps}kbps · {human_size(size)}", "ba[ext=m4a]/ba/b",
+            out.append((f"🎵 audio · mp3 {kbps}kbps · {human_size(size)}", a_sel,
                         [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": kbps}], size))
     return out
 

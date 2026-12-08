@@ -120,7 +120,7 @@ Rick Astley - Never Gonna Give You Up  ·  3:33
 🎵 audio · mp3 128kbps · 3.3 MB
 ```
 
-Every video option is `.mp4`, made by pairing YouTube's H.264 stream with its best m4a audio and muxing them, because mp4 is the one container every phone and browser plays. Audio options are that same best audio re-encoded to mp3.
+Every video option is `.mp4`, made by pairing YouTube's H.264 stream with its best m4a audio and muxing them, because mp4 is the one container every phone and browser plays. Audio options are that same best audio re-encoded to mp3. When YouTube offers only a merged stream, the bot offers that merged mp4 directly instead of returning an empty menu.
 
 The sizes are real figures from YouTube's own metadata rather than an estimate, so what a button promises is what lands in the chat, and the delivered file keeps the name of the video.
 

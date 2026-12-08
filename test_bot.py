@@ -322,6 +322,7 @@ for status in (401, 403, 429):
         assert get.call_count == 1, get.call_count
 
 from bot import yt_parse, yt_choices, yt_name, human_size, human_time
+import yt_dlp as _yt_dlp
 assert yt_parse("https://www.youtube.com/watch?v=dQw4w9WgXcQ") == "dQw4w9WgXcQ"
 assert yt_parse("https://youtu.be/dQw4w9WgXcQ?t=43") == "dQw4w9WgXcQ"
 assert yt_parse("https://www.youtube.com/shorts/dQw4w9WgXcQ") == "dQw4w9WgXcQ"
@@ -360,6 +361,134 @@ assert "137" not in choices[0][1] and "140" not in choices[0][1]  # never bake i
 assert choices[0][3] == 1100  # 1000 video + 100 audio
 assert choices[-1][2] == [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": 128}]
 assert yt_choices({"formats": [{"format_id": "x", "ext": "mhtml", "vcodec": "none", "acodec": "none"}]}) == []
+assert yt_choices({}) == []  # a missing formats key is treated as no formats
+
+# Some YouTube clients hand back only a ready-made merged stream: no video-only or audio-only entries to
+# pair. The menu must still fill with that merged mp4 and mp3 tiers re-extracted from it.
+COMBINED = {"duration": 213, "formats": [
+    {"format_id": "18", "ext": "mp4", "height": 360, "vcodec": "avc1.42001E",
+     "acodec": "mp4a.40.2", "protocol": "https", "filesize": 1500000, "tbr": 500},
+]}
+cc = yt_choices(COMBINED)
+assert cc, "a merged-only format list must still produce a menu"
+assert [c[0] for c in cc] == ["🎬 360p · mp4 · 1.4 MB",
+                              "🎵 audio · mp3 320kbps · 8.1 MB", "🎵 audio · mp3 192kbps · 4.9 MB",
+                              "🎵 audio · mp3 128kbps · 3.3 MB"], [c[0] for c in cc]
+assert cc[0][1] == ("b[vcodec^=avc1][height<=360][ext=mp4][acodec!=none]"
+                    "/b[height<=360][ext=mp4][acodec!=none]") and cc[0][1].startswith("b[")  # merged stream, no merge
+assert "+" not in cc[0][1] and cc[0][2] is None and cc[0][3] == 1500000
+assert cc[1][1] == "ba[ext=m4a]/ba/b[acodec!=none]"  # falls back to the merged stream's audio
+assert cc[1][2] == [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": 320}]
+
+# a merged stream plus a separate audio-only stream: there is no video-only pair, so the merged 360p is
+# still offered as video, while the audio buttons use the audio-only stream (best_a exists).
+COMBINED_PLUS_AUDIO = {"duration": 213, "formats": [
+    {"format_id": "18", "ext": "mp4", "height": 360, "vcodec": "avc1.42001E",
+     "acodec": "mp4a.40.2", "protocol": "https", "filesize": 1500000, "tbr": 500},
+    {"format_id": "140", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2",
+     "protocol": "https", "filesize": 100, "abr": 130},
+]}
+ca = yt_choices(COMBINED_PLUS_AUDIO)
+assert [c[0] for c in ca if c[0].startswith("🎬")] == ["🎬 360p · mp4 · 1.4 MB"]
+assert ca[0][1] == ("b[vcodec^=avc1][height<=360][ext=mp4][acodec!=none]"
+                    "/b[height<=360][ext=mp4][acodec!=none]")
+assert [c[1] for c in ca if c[0].startswith("🎵")] == ["ba[ext=m4a]/ba/b"] * 3
+
+# one button per height, highest first, avc1 preferred at each height even when av01 has a higher bitrate
+COMBINED_TWO = {"duration": 100, "formats": [
+    {"format_id": "18", "ext": "mp4", "height": 360, "vcodec": "avc1.42001E",
+     "acodec": "mp4a.40.2", "protocol": "https", "filesize": 2048, "tbr": 500},
+    {"format_id": "22", "ext": "mp4", "height": 720, "vcodec": "avc1.64001F",
+     "acodec": "mp4a.40.2", "protocol": "https", "filesize": 4096, "tbr": 1500},
+    {"format_id": "av01", "ext": "mp4", "height": 720, "vcodec": "av01.0.08M.08",
+     "acodec": "mp4a.40.2", "protocol": "https", "filesize": 8192, "tbr": 2000},
+]}
+vids2 = [c for c in yt_choices(COMBINED_TWO) if c[0].startswith("🎬")]
+assert [c[0] for c in vids2] == ["🎬 720p · mp4 · 4.0 kB", "🎬 360p · mp4 · 2.0 kB"], [c[0] for c in vids2]
+assert [c[1] for c in vids2] == ["b[vcodec^=avc1][height<=720][ext=mp4][acodec!=none]"
+                                 "/b[height<=720][ext=mp4][acodec!=none]",
+                                 "b[vcodec^=avc1][height<=360][ext=mp4][acodec!=none]"
+                                 "/b[height<=360][ext=mp4][acodec!=none]"]
+assert [c[3] for c in vids2] == [4096, 2048]
+# the 720p merged selector prefers avc1, so it must resolve to format 22 (avc1), not the av01 stream
+# whose higher tbr the default sort would otherwise rank first.
+with _yt_dlp.YoutubeDL({"quiet": True}) as _y:
+    _ctx = {"formats": COMBINED_TWO["formats"], "has_merged_format": True, "incomplete_formats": False}
+    assert [f["format_id"] for f in _y.build_format_selector(vids2[0][1])(_ctx)] == ["22"]
+
+# a merged stream above YT_MAX_H is not offered as video; its audio is still extractable
+cc3 = yt_choices({"duration": 10, "formats": [
+    {"format_id": "272", "ext": "mp4", "height": 1440, "vcodec": "avc1.640032",
+     "acodec": "mp4a.40.2", "protocol": "https", "filesize": 9999, "tbr": 9000},
+]})
+assert not any(c[0].startswith("🎬") for c in cc3), "height above YT_MAX_H must not be offered"
+assert any(c[0].startswith("🎵") for c in cc3)
+
+# adaptive video and a merged stream together: the existing menu is unchanged, no extra 360p button
+MIXED = {"duration": INFO["duration"], "formats": INFO["formats"] + [
+    {"format_id": "18", "ext": "mp4", "height": 360, "vcodec": "avc1.42001E",
+     "acodec": "mp4a.40.2", "protocol": "https", "filesize": 1500000, "tbr": 500},
+]}
+assert [c[0] for c in yt_choices(MIXED)] == [c[0] for c in choices]
+assert [c[1] for c in yt_choices(MIXED)] == [c[1] for c in choices]
+
+# no audio at all: video-only adaptive cannot be muxed, so only a merged stream can save the menu
+VIDEO_ONLY = {"duration": 213, "formats": [
+    {"format_id": "137", "ext": "mp4", "height": 1080, "vcodec": "avc1.640028",
+     "acodec": "none", "protocol": "https", "filesize": 1000, "tbr": 3000},
+]}
+assert yt_choices(VIDEO_ONLY) == []
+VIDEO_ONLY_PLUS_COMBINED = {"duration": 213, "formats": VIDEO_ONLY["formats"] + [
+    {"format_id": "18", "ext": "mp4", "height": 360, "vcodec": "avc1.42001E",
+     "acodec": "mp4a.40.2", "protocol": "https", "filesize": 1500000, "tbr": 500},
+]}
+vc = yt_choices(VIDEO_ONLY_PLUS_COMBINED)
+assert [c[0] for c in vc if c[0].startswith("🎬")] == ["🎬 360p · mp4 · 1.4 MB"]
+assert any(c[0].startswith("🎵") for c in vc)
+
+# the menu promises mp4, so a merged webm is never a video button; its audio can still become mp3
+COMBINED_WEBM = {"duration": 213, "formats": [
+    {"format_id": "43", "ext": "webm", "height": 360, "vcodec": "vp8", "acodec": "vorbis",
+     "protocol": "https", "filesize": 1200, "tbr": 500},
+]}
+wc = yt_choices(COMBINED_WEBM)
+assert not any(c[0].startswith("🎬") for c in wc)
+assert [c[0] for c in wc] == ["🎵 audio · mp3 320kbps · 8.1 MB", "🎵 audio · mp3 192kbps · 4.9 MB",
+                              "🎵 audio · mp3 128kbps · 3.3 MB"]
+assert wc[0][1] == "ba[ext=m4a]/ba/b[acodec!=none]"
+
+# the merged selector must resolve offline to the merged format itself
+with _yt_dlp.YoutubeDL({"quiet": True}) as _y:
+    _ctx = {"formats": COMBINED["formats"], "has_merged_format": True, "incomplete_formats": False}
+    assert [f["format_id"] for f in _y.build_format_selector(cc[0][1])(_ctx)] == ["18"]
+    # `ba` matches no audio-only stream here, so the trailing /b[acodec!=none] re-extracts from merged 18
+    assert [f["format_id"] for f in _y.build_format_selector(cc[1][1])(_ctx)] == ["18"]
+
+# regression: the merged button must resolve to the merged format, never a higher-bitrate video-only
+# stream at the same height. Bare `b` already prefers merged formats when one matches, but its
+# incomplete-formats fallback (used when a later extraction has no merged match) can pick a video-only
+# stream; the explicit [acodec!=none] filter is what keeps that fallback from producing a silent mp4.
+VIDEO_ONLY_AND_COMBINED_SAME_HEIGHT = {"duration": 213, "formats": [
+    {"format_id": "137", "ext": "mp4", "height": 360, "vcodec": "avc1.64001E",
+     "acodec": "none", "protocol": "https", "filesize": 1000, "tbr": 3000},
+    {"format_id": "18", "ext": "mp4", "height": 360, "vcodec": "avc1.42001E",
+     "acodec": "mp4a.40.2", "protocol": "https", "filesize": 1500000, "tbr": 500},
+]}
+sc = [c for c in yt_choices(VIDEO_ONLY_AND_COMBINED_SAME_HEIGHT) if c[0].startswith("🎬")]
+assert [c[0] for c in sc] == ["🎬 360p · mp4 · 1.4 MB"], [c[0] for c in sc]
+assert sc[0][1] == ("b[vcodec^=avc1][height<=360][ext=mp4][acodec!=none]"
+                    "/b[height<=360][ext=mp4][acodec!=none]")
+with _yt_dlp.YoutubeDL({"quiet": True}) as _y:
+    _ctx = {"formats": VIDEO_ONLY_AND_COMBINED_SAME_HEIGHT["formats"],
+            "has_merged_format": True, "incomplete_formats": False}
+    assert [f["format_id"] for f in _y.build_format_selector(sc[0][1])(_ctx)] == ["18"], \
+        "the merged button must not download the higher-bitrate silent 137 stream"
+    # and the same button must not fall back to a video-only stream when a later extraction only has
+    # that one: `b`'s incomplete-formats fallback would otherwise resolve to 137 and drop the audio.
+    _ctx = {"formats": VIDEO_ONLY_AND_COMBINED_SAME_HEIGHT["formats"][:1],
+            "has_merged_format": False, "incomplete_formats": True}
+    assert [f["format_id"] for f in _y.build_format_selector(sc[0][1])(_ctx)] == [], \
+        "a video-only fallback is a silent mp4 and must not be selected"
 
 from bot import yt_cookies, yt_error, T
 import os
