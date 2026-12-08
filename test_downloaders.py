@@ -33,16 +33,28 @@ def check_spotify():
     # Network calls are replaced; request isolation, reuse and failure handling are real.
     song = SimpleNamespace(name="Song", artists=["Artist"], duration=123)
     calls = []
+    provider_opts = []
+    closed = []
+
+    class Provider:
+        # The provider's own params must survive the handler replacement; the empty params mirror a
+        # fresh spotDL provider and let the runtime options be asserted on their own.
+        audio_handler = SimpleNamespace(params={}, close=lambda: closed.append(True))
 
     class Spotdl:
         def __init__(self, **kwargs):
             calls.append(kwargs)
             self.downloader = SimpleNamespace(settings=kwargs["downloader_settings"],
-                audio_providers=[], search=lambda song: "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+                audio_providers=[Provider()],
+                search=lambda song: "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
 
         def search(self, urls):
             assert urls == ["https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT"]
             return [song]
+
+    class HandlerRecorder:
+        def __init__(self, opts):
+            provider_opts.append(opts)
 
     def download(vid, choice, folder, title):
         assert vid == "dQw4w9WgXcQ"
@@ -55,7 +67,9 @@ def check_spotify():
             "spotdl": SimpleNamespace(Spotdl=Spotdl),
             "spotdl.utils.metadata": SimpleNamespace(embed_metadata=lambda path, song: None)}), \
             patch.object(bot, "SPOTIFY_CLIENT", None), patch.object(bot, "yt_ffmpeg", return_value={}), \
-            patch.object(bot, "yt_download", side_effect=download):
+            patch.object(bot, "yt_download", side_effect=download), \
+            patch.object(bot.shutil, "which", side_effect=lambda exe: "/usr/bin/node" if exe == "node" else None), \
+            patch.object(bot.yt_dlp, "YoutubeDL", HandlerRecorder):
         for name in ("first", "second"):
             folder = os.path.join(tmp, name)
             path, title, artists, duration = bot.spotify_download(
@@ -64,6 +78,9 @@ def check_spotify():
             assert Path(path).parent == Path(folder)
             assert (title, artists, duration) == ("Song", "Artist", 123)
         assert len(calls) == 1, "reuse the initialized downloader across requests"
+        assert len(provider_opts) == 1, "replace the provider handler once, when the client is built"
+        assert provider_opts[0]["js_runtimes"] == {"node": {}}, provider_opts[0].get("js_runtimes")
+        assert closed == [True], "the provider's original handler is closed"
         settings = calls[0]["downloader_settings"]
         assert settings["threads"] == 1 and settings["lyrics_providers"] == []
         assert settings["format"] == "m4a" and settings["bitrate"] == "auto"

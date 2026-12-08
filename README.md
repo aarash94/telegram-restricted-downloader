@@ -21,7 +21,7 @@ One Python file, no database, no web server.
 ## Setup
 
 1. **Python 3.11 or newer**, then `pip install -r requirements.txt`. Spotify support uses spotDL 4.6, which requires Python 3.11+. Use Python below 3.16 with the current spotDL release.
-2. **A JavaScript runtime**, for YouTube and Spotify's matching audio: deno or node. YouTube signs its streams with a challenge and yt-dlp runs the solver through one of them. deno is a single `deno.exe` you can drop anywhere. See [YouTube setup](#youtube-setup) if you would rather not touch `PATH`.
+2. **A JavaScript runtime**, for YouTube and Spotify's matching audio: deno or node at a version the installed yt-dlp supports (current releases require deno 2.3+ / node 22+). YouTube signs its streams with a challenge and yt-dlp runs the solver through one of them. deno is yt-dlp's default; the bot also enables node automatically when it finds node on `PATH`. deno is a single `deno.exe` you can drop anywhere. See [YouTube setup](#youtube-setup) if you would rather not touch `PATH`.
 3. Create an application at https://my.telegram.org to get `API_ID` and `API_HASH`, and a bot from [@BotFather](https://t.me/BotFather) to get `BOT_TOKEN`.
 4. `cp .env.example .env` and fill in the values.
 5. `python bot.py`. The first run asks for the phone number and login code of the fetching account, plus the two-step password if enabled. The login is saved to `user.session`, so this happens once.
@@ -136,7 +136,7 @@ All optional. Defaults work; nothing here needs setting unless YouTube is refusi
 | `YT_AUDIO_KBPS` | `128,192,320` | Audio bitrates, one button each. Trim the list to taste. |
 | `YT_COOKIES` | *(empty)* | Cookies for YouTube's bot check. A browser name, or a path to `cookies.txt`. |
 | `YT_CLIENTS` | `default,-tv_downgraded,web_embedded` | Which YouTube players yt-dlp may ask. |
-| `YT_JS_RUNTIME` | *(empty)* | Full path to `deno.exe` or `node.exe`, for when neither is on `PATH`. |
+| `YT_JS_RUNTIME` | *(empty)* | Full path to `deno.exe` or `node.exe`, only when the runtime is not on `PATH`. The bot enables deno or node when it finds it on `PATH`, at a version the installed yt-dlp supports (current releases require deno 2.3+ / node 22+). |
 
 Two notes on the audio tiers. A tier above what a video's own audio provides is still encoded at that bitrate, so it plays everywhere but adds no detail over the source. And a `1280x720` button at 36 minutes is already around 600 MB, while 1080p is over 1 GB — Telegram's ceiling for what a bot may upload is 2 GB, so on long videos a lower `YT_MAX_H` is the difference between working and failing at the upload step.
 
@@ -146,11 +146,13 @@ Two things beyond the pip install, both for YouTube only.
 
 **The challenge solver.** `requirements.txt` asks for `yt-dlp[default]`, which pulls `yt-dlp-ejs`. Those are the solver scripts, and they are not part of a plain `yt-dlp` install. Without them YouTube's "n challenge" fails, every stream arrives without a URL, and yt-dlp offers only storyboard images — which it reports as *"Requested format is not available"*.
 
-**A JavaScript runtime.** Install [deno](https://github.com/denoland/deno/releases) (a single file, no installer) or node. If adding it to `PATH` is awkward on Windows, name it instead:
+**A JavaScript runtime.** Install [deno](https://github.com/denoland/deno/releases) (a single file, no installer) or node at a version the installed yt-dlp supports; current releases require deno 2.3+ / node 22+. yt-dlp's default is deno alone, but the bot enables either runtime when it finds it on `PATH`. If adding it to `PATH` is awkward on Windows, name it instead:
 
 ```
 YT_JS_RUNTIME=C:\Users\You\Downloads\deno.exe
 ```
+
+`YT_JS_RUNTIME` is only needed when the runtime is not on `PATH`; it wins over auto-detection.
 
 ### When YouTube refuses the address
 
@@ -182,7 +184,7 @@ The bot turns the failures it knows about into plain sentences rather than passi
 | Instagram `401 Unauthorized` / *"Please wait a few minutes"* / Instagram refuses the public post page | Instagram refused the request or the public post page; the bot reports it as its Instagram-refused message. Pause downloads and configure a saved session via `IG_USERNAME`; see [Instagram login](#instagram-login). Public posts are retried anonymously through the page, but private/gated posts always need the session. If already configured, check the account in a browser and renew its session. |
 | *"Failed to decrypt with DPAPI"* | A Chromium browser was named on Windows. Export a `cookies.txt`, or use Firefox. |
 | *"The page needs to be reloaded"* | With cookies set, yt-dlp asks for a player YouTube is refusing ([yt-dlp#16212](https://github.com/yt-dlp/yt-dlp/issues/16212), [#17389](https://github.com/yt-dlp/yt-dlp/issues/17389)). Adjust `YT_CLIENTS`. |
-| *"Requested format is not available"* | The challenge solver is missing, or there is no JS runtime. Run `pip install -U "yt-dlp[default]"` and check `YT_JS_RUNTIME`. |
+| *"Requested format is not available"* | No supported JS runtime (deno or node at a version the installed yt-dlp supports, on `PATH` or `YT_JS_RUNTIME`; current releases require deno 2.3+ / node 22+), the challenge solver `yt-dlp-ejs` is missing, or yt-dlp is outdated. Run `pip install -U -r requirements.txt`, which installs both yt-dlp and the solver, and check the runtime version. |
 | Buttons appear, tapping does nothing | yt-dlp is too old for YouTube's current player rules. `pip install -U --pre yt-dlp`. |
 | Only some videos work | Not a fault. YouTube's challenge is per video and driven by how much traffic it has seen. |
 
